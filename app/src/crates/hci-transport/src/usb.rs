@@ -108,6 +108,8 @@ use win_sys::usb_isoch::{self, Event, IsochIn, IsochOut, Win32Error};
 
 use crate::reassembly::Reassembler;
 
+mod fc7800_iso;
+
 /// HCI command control transfer timeout. A working controller accepts
 /// commands at once, firmware download chunks included.
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -576,6 +578,7 @@ pub fn list_candidates(known: &[(u16, u16)]) -> Vec<UsbCandidate> {
 
 struct Opened {
     fc7800: Option<Fc7800Mode>,
+    iso03: Option<fc7800_iso::Iso03>,
     /// Kept for the control pipe (commands) and the endpoints' lifetime
     interface: Interface,
     /// The event pipe, read again on close for the reset's answer
@@ -1454,8 +1457,18 @@ impl HciBackend for UsbTransport {
                 None => tracing::debug!("USB: {name} pipe not halted, left as it is"),
             }
         }
-        // Interface 1 only when the stack offers voice
-        let sco = if self.sco { Sco::claim(&device) } else { None };
+        let fc7800 = Fc7800Mode::for_device(device.device_descriptor().as_bytes());
+        // The FC7800 experiment needs exclusive access to the voice interface
+        // even for an output-only stream. Never fall back to bulk on failure.
+        let (sco, iso03) = if let Some(alt) = fc7800.and_then(Fc7800Mode::iso03_alt) {
+            let port = Sco::claim(&device).ok_or_else(|| {
+                tracing::warn!("FC7800 probe: could not claim interface 1");
+                "FC7800 interface 1 unavailable".to_owned()
+            })?;
+            (None, Some(fc7800_iso::Iso03::new(port, alt)))
+        } else {
+            (if self.sco { Sco::claim(&device) } else { None }, None)
+        };
         let iso = crate::iso_intr::IsoInterface::open(&device, mediatek, &upstream);
         STATS.take();
         tracing::info!(
@@ -1505,7 +1518,6 @@ impl HciBackend for UsbTransport {
                 }),
             )?);
         }
-        let fc7800 = Fc7800Mode::for_device(device.device_descriptor().as_bytes());
         let acl_writer = {
             let (stop, upstream) = (stop.clone(), upstream.clone());
             let serial = fc7800 == Some(Fc7800Mode::Serial);
@@ -1524,6 +1536,7 @@ impl HciBackend for UsbTransport {
         };
         self.opened = Some(Opened {
             fc7800,
+            iso03,
             interface,
             event_addr,
             device,
@@ -1545,6 +1558,7 @@ impl HciBackend for UsbTransport {
 
     fn close(&mut self) {
         let Some(mut opened) = self.opened.take() else { return };
+        drop(opened.iso03.take());
         tracing::debug!("USB: closing; stopping {} I/O thread(s)", opened.threads.len());
         let started = Instant::now();
         // Before interface 1 goes: its buffers are unregistered once the
@@ -1717,6 +1731,13 @@ impl HciBackend for UsbTransport {
                 }
                 true
             }
+            Some(1) if packet_type == HCI_ISO_DATA_PACKET && o.iso03.is_some() => {
+                let sent = o.iso03.as_mut().is_some_and(|iso| iso.send(packet));
+                if sent {
+                    o.upstream.packet_sent();
+                }
+                sent
+            }
             Some(1) if packet_type == HCI_ISO_DATA_PACKET && o.iso.is_some() => {
                 let sent = o.iso.as_ref().is_some_and(|iso| iso.send(packet));
                 if sent {
@@ -1775,6 +1796,9 @@ pub enum Fc7800Mode {
     Delay,
     Framed,
     Late,
+    Iso03,
+    Iso03Alt6,
+    Iso03Alt5,
 }
 
 impl Fc7800Mode {
@@ -1792,6 +1816,18 @@ impl Fc7800Mode {
             Ok("delay") => Some(Self::Delay),
             Ok("framed") => Some(Self::Framed),
             Ok("late") => Some(Self::Late),
+            Ok("iso03") => Some(Self::Iso03),
+            Ok("iso03alt6") => Some(Self::Iso03Alt6),
+            Ok("iso03alt5") => Some(Self::Iso03Alt5),
+            _ => None,
+        }
+    }
+
+    fn iso03_alt(self) -> Option<u8> {
+        match self {
+            Self::Iso03 => Some(7),
+            Self::Iso03Alt6 => Some(6),
+            Self::Iso03Alt5 => Some(5),
             _ => None,
         }
     }
