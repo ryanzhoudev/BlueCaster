@@ -60,6 +60,19 @@ const LINK_TRIES: u32 = 3;
 /// Set-ups after a lost stream (v1's command line; its GUI tried 10 times,
 /// up to 40 s each)
 const RECONNECT_ATTEMPTS: u32 = 3;
+
+/// A successful CIS setup restarts the normal reconnect loop. Bound a run
+/// of setups where the FC7800 never reports a single completed ISO packet.
+#[derive(Default)]
+struct StartupStalls(u32);
+
+impl StartupStalls {
+    fn exhausted(&mut self, stalled_before_first_completion: bool) -> bool {
+        self.0 = if stalled_before_first_completion { self.0 + 1 } else { 0 };
+        self.0 >= RECONNECT_ATTEMPTS
+    }
+}
+
 const RECONNECT_WAIT: Duration = Duration::from_secs(3);
 /// One scan for headphones that were turned off; short to see a stop
 const OFF_FIND: Duration = Duration::from_secs(2);
@@ -1287,6 +1300,7 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
     // CIS of the stream that get no SDU through while the others play (an
     // earbud whose controller queue never empties)
     let mut shown_stalled = 0;
+    let mut startup_stalls = StartupStalls::default();
     // Devices of the stream that went away while the others play on (an
     // earbud put in its case), and when to look for the missing ones
     let mut shown_dropped = 0;
@@ -1741,6 +1755,13 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
 
         // A device or CIS went away: tear down and set it up again
         tracing::debug!("le stream: lost after {} s of the session", session_start.elapsed().as_secs());
+        if startup_stalls.exhausted(host.le_fc7800_start_stalled()) {
+            let reason = format!("FC7800 reported zero ISO completions on {RECONNECT_ATTEMPTS} consecutive starts");
+            tracing::warn!("LE Audio: {reason}, ending automatic retries");
+            inner.notify(StreamState::Error, Msg::with("error.le_audio_stream", &[&reason]));
+            lost_for_good = true;
+            break;
+        }
         if !inner.auto_reconnect() {
             tracing::info!("LE Audio stream lost: reconnecting is off, the session ends");
             // Not connected again by a Bluetooth restart either
@@ -2813,6 +2834,19 @@ fn connect_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_consecutive_zero_completion_starts_exhaust_retries() {
+        let mut stalls = StartupStalls::default();
+        for _ in 1..RECONNECT_ATTEMPTS {
+            assert!(!stalls.exhausted(true));
+        }
+        assert!(!stalls.exhausted(false));
+        for _ in 1..RECONNECT_ATTEMPTS {
+            assert!(!stalls.exhausted(true));
+        }
+        assert!(stalls.exhausted(true));
+    }
 
     /// Three reports in a row with 50 late SDUs out of 200 sent across two
     /// sinks (25 % loss); 300 sets and 150 late SDUs from there

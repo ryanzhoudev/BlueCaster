@@ -278,7 +278,10 @@ impl BtHost {
         link: Duration,
         timeout: Duration,
     ) -> Result<LeDeviceId, String> {
-        self.le_connect_as(addr, name, link, timeout, ConnectOptions::default())
+        // Use the saved LE bonds during a transport experiment. A failed
+        // reconnect must not replace a user's existing pairing.
+        let keys_only = std::env::var("BLUECASTER_FC7800_BONDED_ONLY").as_deref() == Ok("1");
+        self.le_connect_as(addr, name, link, timeout, ConnectOptions { keys_only, ..Default::default() })
     }
 
     /// [`BtHost::le_connect`] without pairing or encryption: the GATT
@@ -449,6 +452,7 @@ impl BtHost {
             return Err(why.into());
         }
         self.le.stream_lost.store(false, Ordering::Release);
+        self.le.fc7800_start_stalled.store(false, Ordering::Release);
         self.le.duplex_failed.store(false, Ordering::Release);
         self.le.split_failed.store(false, Ordering::Release);
         self.le.short_frames_failed.store(false, Ordering::Release);
@@ -748,6 +752,11 @@ impl BtHost {
     /// session stops and sets the stream up again)
     pub fn le_stream_lost(&self) -> bool {
         self.le.stream_lost.swap(false, Ordering::AcqRel)
+    }
+
+    /// Only set by the all-CIS watchdog, never on an ordinary link loss.
+    pub fn le_fc7800_start_stalled(&self) -> bool {
+        self.le.fc7800_start_stalled.load(Ordering::Acquire)
     }
 
     /// The last le_start_stream failed while setting up the sinks apart from

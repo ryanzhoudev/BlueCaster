@@ -697,6 +697,9 @@ pub trait UnicastEnv {
     fn low_latency(&self) -> bool {
         false
     }
+    fn test_framed_iso(&self) -> bool {
+        false
+    }
     /// Developer > Debug's CIG values ([`set_cig_overrides`])
     fn cig_overrides(&self) -> CigOverrides {
         cig_overrides()
@@ -1254,6 +1257,10 @@ impl Unicast {
         let mut rtn_pref = [u8::MAX; 2];
         let mut phy = plan.phy;
         let mut framing = plan.preset.framing | src.map_or(0, |s| s.preset.framing);
+        if env.test_framed_iso() {
+            tracing::info!("FC7800 probe: requesting framed ISO in the CIG and ASE QoS");
+            framing = 1;
+        }
         for pa in plan.ases() {
             let Some(a) = ase_of(env, &pa) else { continue };
             let dir = usize::from(!pa.sink);

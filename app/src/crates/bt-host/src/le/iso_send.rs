@@ -121,6 +121,9 @@ use le_audio::sdu_queue::{QueueStats, SduSet, SendCounters, SendGuard};
 
 use super::LeStreamStats;
 use super::core::SharedSduQueue;
+use hci_transport::usb::Fc7800Mode;
+
+mod fc7800;
 
 /// SDUs queued per BIS in the controller (at most), and the jitter
 /// buffer's prefill base
@@ -368,6 +371,12 @@ fn phy_name(phy: u8) -> &'static str {
 
 /// What the sender needs of BTstack (the Stack; a fake in the tests)
 pub(crate) trait IsoOut {
+    fn fc7800_mode(&self) -> Option<Fc7800Mode> {
+        None
+    }
+    fn send_probe_read(&self, _packet: &[u8]) -> u8 {
+        ERROR_CODE_COMMAND_DISALLOWED
+    }
     fn time_ms(&self) -> u32;
     fn set_queue(&self, packets: u8);
     /// CIS can-send-now for every CIS of the CIG of `cis`: BTstack's status
@@ -389,6 +398,15 @@ pub(crate) trait IsoOut {
 }
 
 impl IsoOut for Stack {
+    fn fc7800_mode(&self) -> Option<Fc7800Mode> {
+        std::env::var_os("BLUECASTER_FC7800")?;
+        Fc7800Mode::for_device(&self.usb_descriptors()?.device)
+    }
+
+    fn send_probe_read(&self, packet: &[u8]) -> u8 {
+        self.cmd_raw(packet)
+    }
+
     fn time_ms(&self) -> u32 {
         Stack::time_ms(self)
     }
@@ -844,6 +862,8 @@ pub struct IsoSender {
     next_cis: usize,
     last_stats_ms: u32,
     last_health_ms: u32,
+    /// Optional startup queries on a unicast connection, before the 2 s stall watchdog.
+    probe: Option<fc7800::Probe>,
     /// CIS whose ISO link counters are still to be read (one command at a
     /// time), the one being read, and whether the controller refused them
     quality_todo: VecDeque<u16>,
@@ -954,6 +974,11 @@ impl IsoSender {
         let now = out.time_ms();
         self.cis = cis_handles.iter().map(|&h| CisOut::new(h, now)).collect();
         self.cis_handles = cis_handles.to_vec();
+        let mode = out.fc7800_mode();
+        if mode.is_some() {
+            tracing::info!("FC7800 probe: monitoring {} CIS during startup", cis_handles.len());
+            self.probe = Some(fc7800::Probe::default());
+        }
         self.publish();
         out.set_queue(self.depth);
         self.timer_resolution = Some(HighTimerResolution::new());
@@ -969,7 +994,12 @@ impl IsoSender {
             self.budget_ms,
             self.pending_max
         );
-        self.activate(out);
+        if mode == Some(Fc7800Mode::Late) {
+            tracing::info!("FC7800 probe: deferring first ISO send by 100 ms");
+            out.timer_start(100);
+        } else {
+            self.activate(out);
+        }
     }
 
     /// As [`IsoSender::start_bigs`] for one BIG
@@ -1040,6 +1070,7 @@ impl IsoSender {
     }
 
     fn reset(&mut self, queue: SharedSduQueue, frame_us: u32) {
+        self.probe = None;
         self.prefill = {
             let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
             q.set_pacing_ppm(0);
@@ -1133,6 +1164,7 @@ impl IsoSender {
 
     /// Stops sending (logs the totals)
     pub(crate) fn stop(&mut self, out: &dyn IsoOut) {
+        self.probe = None;
         self.stopping = false;
         self.finish_by_ms = None;
         self.round_finished = false;
@@ -1194,6 +1226,11 @@ impl IsoSender {
         self.stall.take()
     }
 
+    /// Called before stop clears the individual CIS counters.
+    pub(super) fn no_initial_completion(&self) -> bool {
+        self.cis.iter().any(|c| c.sent > 0) && self.cis.iter().all(|c| c.completed == 0)
+    }
+
     /// BIG rounds well below the frame rate for [`RATE_SLOW_WINDOWS`]
     /// windows in a row (the controller takes only some of the SDUs, the
     /// jitter buffer drops the rest): why, once per start
@@ -1248,6 +1285,9 @@ impl IsoSender {
     /// the depth), Number Of Completed Packets and the transport's packet
     /// sent (room again: send)
     pub(crate) fn on_hci_event(&mut self, out: &dyn IsoOut, packet: &[u8]) {
+        if let Some(probe) = &mut self.probe {
+            probe.on_event(packet);
+        }
         if let Some(e) = events::le_cis_established(packet) {
             self.on_cis_established(e);
             return;
@@ -1307,11 +1347,7 @@ impl IsoSender {
             return;
         }
         if let Some(c) = self.cis.iter_mut().find(|c| c.handle == handle) {
-            let since = if c.quality.is_some() {
-                "since the last line"
-            } else {
-                "the controller's totals, earlier links included"
-            };
+            let since = if c.quality.is_some() { "since the last line" } else { "initial controller counters" };
             tracing::info!(
                 "LE ISO link quality: CIS 0x{handle:04X} ({since}): {}",
                 iso_quality_line(&q, c.quality.as_ref())
@@ -1672,6 +1708,14 @@ impl IsoSender {
         }
         // Before the SDUs take BTstack's packet buffer again (the last one
         // is out by now)
+        if let Some(probe) = &mut self.probe {
+            if probe.poll(out, &self.cis, elapsed_ms) && !self.quality_off {
+                self.quality_todo.extend(self.cis.iter().filter(|c| c.alive && c.sent > 0).map(|c| c.handle));
+            }
+            if probe.finished() {
+                self.probe = None;
+            }
+        }
         self.read_next_quality(out);
         self.flush(out);
         // flush() reads the clock again and may set a CIS's progress later
@@ -2265,6 +2309,9 @@ mod tests {
     struct Fake {
         now: Cell<u32>,
         log: RefCell<Vec<String>>,
+        mode: Option<Fc7800Mode>,
+        probe_busy: Cell<bool>,
+        reads: RefCell<Vec<Vec<u8>>>,
         /// CIS requests still refused with Command Disallowed (CIG not active)
         refuse: Cell<u32>,
         /// Sends still refused with BTSTACK_ACL_BUFFERS_FULL
@@ -2286,6 +2333,16 @@ mod tests {
     }
 
     impl IsoOut for Fake {
+        fn fc7800_mode(&self) -> Option<Fc7800Mode> {
+            self.mode
+        }
+        fn send_probe_read(&self, packet: &[u8]) -> u8 {
+            if self.probe_busy.replace(false) {
+                return BTSTACK_ACL_BUFFERS_FULL;
+            }
+            self.reads.borrow_mut().push(packet.to_vec());
+            0
+        }
         fn time_ms(&self) -> u32 {
             let now = self.now.get();
             self.now.set(now.wrapping_add(self.step.get()));
@@ -2370,6 +2427,76 @@ mod tests {
     fn at(s: &mut IsoSender, out: &Fake, ms: u32) {
         out.now.set(ms);
         s.on_timer(out);
+    }
+
+    #[test]
+    fn fc7800_reads_do_not_free_credits_and_stop_with_the_stream() {
+        let out = Fake { mode: Some(Fc7800Mode::Probe), ..Default::default() };
+        let mut s = IsoSender::new(Arc::default());
+        assert!(!s.no_initial_completion());
+        s.start(&out, &[4, 5], queue(2), 10_000, 7, 15);
+        for ms in (10..200).step_by(10) {
+            at(&mut s, &out, ms);
+        }
+        out.probe_busy.set(true);
+        at(&mut s, &out, 200);
+        assert!(out.reads.borrow().is_empty());
+        at(&mut s, &out, 210);
+        at(&mut s, &out, 220);
+        assert_eq!(*out.reads.borrow(), [vec![0x61, 0x20, 2, 4, 0]]);
+        let reply = [14, 4, 1, 0x61, 0x20, 12];
+        s.on_hci_event(&out, &reply);
+        at(&mut s, &out, 230);
+        assert_eq!(out.reads.borrow()[1], [0x61, 0x20, 2, 5, 0]);
+        s.on_hci_event(&out, &reply);
+        at(&mut s, &out, 240);
+        assert_eq!(out.reads.borrow()[2], [13, 16, 0]);
+        s.on_hci_event(&out, &[14, 4, 1, 13, 16, 1]);
+        at(&mut s, &out, 250);
+        assert_eq!(out.reads.borrow()[3], [15, 16, 8, 3, 0, 0, 0, 0, 2, 0, 0]);
+        s.on_hci_event(&out, &[14, 4, 1, 15, 16, 1]);
+        for ms in (260..1200).step_by(10) {
+            at(&mut s, &out, ms);
+        }
+        assert_eq!(out.reads.borrow().len(), 4);
+        at(&mut s, &out, 1200);
+        assert_eq!(out.reads.borrow()[4], [0x61, 0x20, 2, 4, 0]);
+        assert!(s.cis.iter().all(|c| c.sent == 7 && c.in_flight.len() == 7));
+        assert!(s.no_initial_completion());
+        s.on_hci_event(&out, &completed(5, 1));
+        assert!(!s.no_initial_completion());
+        s.stop(&out);
+        assert!(s.probe.is_none());
+        s.on_hci_event(&out, &reply);
+        assert_eq!(out.reads.borrow().len(), 5);
+    }
+
+    #[test]
+    fn fc7800_unanswered_read_expires_without_resetting_the_watchdog() {
+        let out = Fake { mode: Some(Fc7800Mode::Probe), ..Default::default() };
+        let mut s = IsoSender::new(Arc::default());
+        s.start(&out, &[4, 5], queue(2), 10_000, 7, 15);
+        for ms in (10..2000).step_by(10) {
+            at(&mut s, &out, ms);
+        }
+        assert_eq!(out.reads.borrow().len(), 1);
+        assert!(s.probe.is_none());
+        assert!(s.take_stall().is_none());
+        at(&mut s, &out, 2000);
+        assert!(s.take_stall().is_some());
+        assert!(s.no_initial_completion());
+    }
+
+    #[test]
+    fn fc7800_late_mode_waits_once_before_sending() {
+        let out = Fake { mode: Some(Fc7800Mode::Late), ..Default::default() };
+        let mut s = IsoSender::new(Arc::default());
+        s.start(&out, &[4, 5], queue(2), 10_000, 7, 15);
+        assert!(!s.active);
+        assert!(out.take().contains(&"timer 100".to_owned()));
+        at(&mut s, &out, 100);
+        assert!(s.active);
+        assert!(!out.sends().is_empty());
     }
 
     #[test]

@@ -340,6 +340,8 @@ pub(crate) struct LeShared {
     pub low_latency: AtomicBool,
     /// Set once when a device or CIS of the running stream was lost
     pub stream_lost: AtomicBool,
+    /// The ISO watchdog ended an FC7800 stream before any CIS completed data.
+    pub fc7800_start_stalled: AtomicBool,
     /// The last stream start failed with the sinks apart from the
     /// microphone (LeStreamRequest::duplex_sinks)
     pub duplex_failed: AtomicBool,
@@ -2874,6 +2876,10 @@ impl UnicastEnv for LeCtx<'_> {
         self.core.shared.low_latency.load(Ordering::Acquire)
     }
 
+    fn test_framed_iso(&self) -> bool {
+        super::iso_send::IsoOut::fc7800_mode(self.stack) == Some(hci_transport::usb::Fc7800Mode::Framed)
+    }
+
     fn cig_remove(&mut self, cig_id: u8) -> u8 {
         let status = self.stack.cig_remove(cig_id);
         tracing::debug!("LE Audio: LE Remove CIG {cig_id} -> 0x{status:02X}");
@@ -3362,6 +3368,11 @@ impl LeCore {
         // No SDU completed on any CIS for a while: as a link lost (the
         // stream is set up again)
         if let Some(why) = self.iso.take_stall() {
+            if self.iso.no_initial_completion()
+                && stack.usb_descriptors().is_some_and(|d| hci_transport::usb::Fc7800Mode::matches_adapter(&d.device))
+            {
+                self.shared.fc7800_start_stalled.store(true, Ordering::Release);
+            }
             self.run(stack, |ctx| ctx.stream_lost(&why));
         }
     }

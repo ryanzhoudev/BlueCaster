@@ -575,6 +575,7 @@ pub fn list_candidates(known: &[(u16, u16)]) -> Vec<UsbCandidate> {
 }
 
 struct Opened {
+    fc7800: Option<Fc7800Mode>,
     /// Kept for the control pipe (commands) and the endpoints' lifetime
     interface: Interface,
     /// The event pipe, read again on close for the reset's answer
@@ -1504,15 +1505,17 @@ impl HciBackend for UsbTransport {
                 }),
             )?);
         }
+        let fc7800 = Fc7800Mode::for_device(device.device_descriptor().as_bytes());
         let acl_writer = {
             let (stop, upstream) = (stop.clone(), upstream.clone());
+            let serial = fc7800 == Some(Fc7800Mode::Serial);
             let t = spawn(
                 "usb-acl-out",
                 Box::new(move || {
                     // Media data has a deadline: a busy PC must not hold
                     // the writer back
                     let _priority = crate::thread_priority("USB ACL writer");
-                    acl_writer_loop(&mut acl_out, acl_rx, acl_recycle_tx, &stop, &upstream)
+                    acl_writer_loop(&mut acl_out, acl_rx, acl_recycle_tx, &stop, &upstream, serial)
                 }),
             )?;
             let thread = t.thread().clone();
@@ -1520,6 +1523,7 @@ impl HciBackend for UsbTransport {
             thread
         };
         self.opened = Some(Opened {
+            fc7800,
             interface,
             event_addr,
             device,
@@ -1703,6 +1707,9 @@ impl HciBackend for UsbTransport {
                 let mut buf = o.command_recycle_rx.try_recv().unwrap_or_default();
                 buf.clear();
                 buf.extend_from_slice(packet);
+                if o.fc7800 == Some(Fc7800Mode::Delay) && fc7800_input_delay(&mut buf) {
+                    tracing::info!("FC7800 probe: transparent HCI input path requested with 1 us controller delay");
+                }
                 o.command_in_flight.store(true, Ordering::Release);
                 if o.command_tx.send((packet_type, buf)).is_err() {
                     o.command_in_flight.store(false, Ordering::Release);
@@ -1757,6 +1764,47 @@ impl Drop for UsbTransport {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Opt-in comparisons for a single USB ID. Only Probe leaves both setup and
+/// timing alone. No mode changes the firmware or supplies controller credits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fc7800Mode {
+    Probe,
+    Serial,
+    Delay,
+    Framed,
+    Late,
+}
+
+impl Fc7800Mode {
+    pub fn matches_adapter(device: &[u8]) -> bool {
+        device.get(8..12) == Some(&[0x89, 0x04, 0x0d, 0xe1])
+    }
+
+    pub fn for_device(device: &[u8]) -> Option<Self> {
+        if !Self::matches_adapter(device) {
+            return None;
+        }
+        match std::env::var("BLUECASTER_FC7800").as_deref() {
+            Ok("probe") => Some(Self::Probe),
+            Ok("serial") => Some(Self::Serial),
+            Ok("delay") => Some(Self::Delay),
+            Ok("framed") => Some(Self::Framed),
+            Ok("late") => Some(Self::Late),
+            _ => None,
+        }
+    }
+}
+
+/// Experimental value reported by Read Local Supported Controller Delay
+/// on 0489:E10D. Only the transparent HCI input path with no configuration.
+fn fc7800_input_delay(cmd: &mut [u8]) -> bool {
+    if !matches!(cmd, [0x6e, 0x20, 13, _, _, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]) {
+        return false;
+    }
+    cmd[12] = 1;
+    true
 }
 
 /// The first two bytes little-endian (a command's opcode, an ACL / ISO
@@ -2005,6 +2053,7 @@ fn acl_writer_loop(
     recycle: mpsc::Sender<Buffer>,
     stop: &AtomicBool,
     upstream: &Upstream,
+    serial: bool,
 ) {
     let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
@@ -2012,9 +2061,13 @@ fn acl_writer_loop(
     // Submit times of the transfers in flight (they complete in order)
     let mut submitted: VecDeque<Instant> = VecDeque::with_capacity(ACL_OUT_TRANSFERS);
     let addr = ep.endpoint_address();
-    tracing::debug!("USB: ACL writer started (0x{addr:02x}, up to {ACL_OUT_TRANSFERS} in flight)");
+    let limit = if serial { 1 } else { ACL_OUT_TRANSFERS };
+    if serial {
+        tracing::info!("FC7800 probe: single outstanding USB bulk OUT transfer on 0x{addr:02x}");
+    }
+    tracing::debug!("USB: ACL writer started (0x{addr:02x}, up to {limit} in flight)");
     while !stop.load(Ordering::Acquire) {
-        while open && ep.pending() < ACL_OUT_TRANSFERS {
+        while open && ep.pending() < limit {
             match rx.try_recv() {
                 Ok(buf) => {
                     ep.submit(buf);
@@ -2039,6 +2092,13 @@ fn acl_writer_loop(
         };
         let len = c.actual_len;
         let handle = acl_handle(&c.buffer);
+        if serial {
+            tracing::info!(
+                "FC7800 probe: bulk OUT handle 0x{handle:04X}, {len}/{} bytes, {:?}",
+                c.buffer.len(),
+                c.status
+            );
+        }
         let _ = recycle.send(c.buffer);
         if let Some(at) = submitted.pop_front() {
             ACL_OUT_LATENCY_US.fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -2199,6 +2259,35 @@ fn writer_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_target_usb_device_matches() {
+        let mut d = [0; 18];
+        d[8..12].copy_from_slice(&[0x89, 4, 0x0d, 0xe1]);
+        assert!(Fc7800Mode::matches_adapter(&d));
+        assert!(!Fc7800Mode::matches_adapter(&d[..11]));
+        d[10] = 0x0e;
+        assert!(!Fc7800Mode::matches_adapter(&d));
+    }
+
+    #[test]
+    fn fc7800_delay_only_changes_the_transparent_input_path_with_zero_delay() {
+        let command = [0x6e, 0x20, 13, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut input = command;
+        assert!(fc7800_input_delay(&mut input));
+        assert_eq!(&input[12..], &[1, 0, 0, 0]);
+        assert_eq!(input[..12], command[..12]);
+        assert!(!fc7800_input_delay(&mut input));
+        let mut truncated = command;
+        assert!(!fc7800_input_delay(&mut truncated[..15]));
+        for i in [0, 1, 2, 5, 6, 7, 12, 13, 14, 15] {
+            let mut other = command;
+            other[i] ^= 1;
+            let before = other;
+            assert!(!fc7800_input_delay(&mut other));
+            assert_eq!(before, other);
+        }
+    }
 
     #[test]
     fn dropped_writes_free_their_slots() {
